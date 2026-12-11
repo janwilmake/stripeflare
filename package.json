@@ -1,11 +1,14 @@
 {
   "name": "stripeflare",
-  "version": "0.0.42",
+  "version": "0.0.43",
   "main": "stripeflare.ts",
   "files": [
     "stripeflare.ts",
     "encrypt-decrypt-js.js"
   ],
+  "scripts": {
+    "test": "node test/test.mjs"
+  },
   "dependencies": {
     "migratable-object": "0.0.12",
     "multistub": "0.0.8",
@@ -13,6 +16,8 @@
     "stripe": "19.1.0"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20250606.0"
+    "@cloudflare/workers-types": "^4.20250606.0",
+    "esbuild": "^0.25.0",
+    "miniflare": "^4.20251011.0"
   }
 }

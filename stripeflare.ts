@@ -137,6 +137,51 @@ const getDOName = (client_reference_id: string): string => {
   return DO_PREFIX + client_reference_id;
 };
 
+/** Which account a payment goes to. Kept in the payer's own database: every delivery of the same event gets the first answer. */
+const PAYMENT_TARGET = `
+  CREATE TABLE IF NOT EXISTS stripeflare_payment_targets (
+    session_id TEXT PRIMARY KEY,
+    access_token TEXT NOT NULL
+  );
+  INSERT INTO stripeflare_payment_targets (session_id, access_token) VALUES (?, ?)
+  ON CONFLICT (session_id) DO UPDATE SET session_id = excluded.session_id
+  RETURNING access_token`;
+
+/** Writes a payment down, once per Checkout Session. Returns no row when it was already there. */
+const ADD_PAYMENT = `
+  CREATE TABLE IF NOT EXISTS stripeflare_payments (
+    session_id TEXT PRIMARY KEY,
+    access_token TEXT NOT NULL,
+    client_reference_id TEXT,
+    amount INTEGER NOT NULL,
+    email TEXT,
+    name TEXT,
+    verified_email TEXT,
+    card_fingerprint TEXT,
+    created_at INTEGER NOT NULL,
+    credited INTEGER NOT NULL DEFAULT 0
+  );
+  INSERT INTO stripeflare_payments (session_id, access_token, client_reference_id, amount, email, name, verified_email, card_fingerprint, created_at)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT (session_id) DO NOTHING
+  RETURNING session_id`;
+
+/**
+ * Adds the payments that aren't in a balance yet. One call, so no other request runs in between. When a webhook
+ * stops halfway, the next delivery finishes it here.
+ */
+const CREDIT_PAYMENTS = `
+  INSERT INTO users (access_token, balance, email, verified_email, card_fingerprint, name, client_reference_id)
+  SELECT access_token, 0, email, verified_email, card_fingerprint, name, client_reference_id
+  FROM stripeflare_payments WHERE credited = 0
+  ON CONFLICT (access_token) DO NOTHING;
+  UPDATE users SET
+    balance = balance + (SELECT SUM(p.amount) FROM stripeflare_payments p WHERE p.access_token = users.access_token AND p.credited = 0),
+    email = (SELECT p.email FROM stripeflare_payments p WHERE p.access_token = users.access_token AND p.credited = 0 ORDER BY p.created_at DESC LIMIT 1),
+    name = (SELECT p.name FROM stripeflare_payments p WHERE p.access_token = users.access_token AND p.credited = 0 ORDER BY p.created_at DESC LIMIT 1)
+  WHERE access_token IN (SELECT access_token FROM stripeflare_payments WHERE credited = 0);
+  UPDATE stripeflare_payments SET credited = 1 WHERE credited = 0`;
+
 export async function stripeBalanceMiddleware<T extends StripeUser>(
   request: Request,
   env: Env,
@@ -404,119 +449,105 @@ async function handleStripeWebhook(
 
     const userFromAccessToken = (userResult.array?.[0] as StripeUser) || null;
 
-    if (userFromAccessToken) {
-      const result = await client.exec(
-        "UPDATE users SET balance = balance + ?, email = ?, name = ? WHERE access_token = ?",
-        amount_total,
-        customer_details.email,
-        customer_details.name || null,
-        access_token
+    // A second browser of a known user points to that user's account: that balance is the one it sees
+    let account = userFromAccessToken?.verified_user_access_token || access_token;
+    let card_fingerprint: string | undefined;
+    let verified_email: string | undefined;
+
+    if (!userFromAccessToken) {
+      // no existing user. Check which user we need to insert it into:
+      const paymentIntent = await stripe.paymentIntents.retrieve(
+        session.payment_intent as string
       );
-      console.log("Payment processed successfully", { result });
-      return new Response("Payment processed successfully", { status: 200 });
-    }
 
-    // no existing user. Check which user we need to insert it into:
+      // const charge = await stripe.charges.retrieve('')
+      const { payment_method_details } = await stripe.charges.retrieve(
+        paymentIntent.latest_charge as string
+      );
 
-    const paymentIntent = await stripe.paymentIntents.retrieve(
-      session.payment_intent as string
-    );
+      card_fingerprint = payment_method_details?.card?.fingerprint;
 
-    // const charge = await stripe.charges.retrieve('')
-    const { payment_method_details } = await stripe.charges.retrieve(
-      paymentIntent.latest_charge as string
-    );
+      verified_email =
+        payment_method_details?.type === "link"
+          ? customer_details.email
+          : undefined;
 
-    const card_fingerprint = payment_method_details?.card?.fingerprint;
+      const userFromEmailResult: { one: { access_token: string } } | null =
+        verified_email
+          ? await client.exec(
+              "SELECT access_token FROM users WHERE verified_email = ?",
+              verified_email
+            )
+          : null;
 
-    const verified_email =
-      payment_method_details?.type === "link"
-        ? customer_details.email
-        : undefined;
-
-    const userFromEmailResult: { one: { access_token: string } } | null =
-      verified_email
-        ? await client.exec(
-            "SELECT access_token FROM users WHERE verified_email = ?",
-            verified_email
+      const userFromFingerprintResult = card_fingerprint
+        ? await aggregateClient.exec(
+            "SELECT access_token FROM users WHERE card_fingerprint = ?",
+            card_fingerprint
           )
         : null;
 
-    const userFromEmail = userFromEmailResult?.one;
-
-    const userFromFingerprintResult = card_fingerprint
-      ? await aggregateClient.exec(
-          "SELECT access_token FROM users WHERE card_fingerprint = ?",
-          card_fingerprint
-        )
-      : null;
-
-    const userFromFingerprint = userFromFingerprintResult?.one;
-
-    const verified_user_access_token =
-      userFromEmail?.access_token || userFromFingerprint?.access_token;
-
-    if (!verified_user_access_token) {
-      // user did not exist and there was no alternate access token found. Let's create the user under the provided access token!
-
-      await client.exec(
-        "INSERT INTO users (access_token, balance, email, verified_email, card_fingerprint, name, client_reference_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        access_token,
-        amount_total,
-        customer_details.email,
-        verified_email || null,
-        card_fingerprint || null,
-        customer_details.name || null,
-        client_reference_id
-      );
-
-      return new Response("Payment processed successfully", { status: 200 });
+      account =
+        userFromEmailResult?.one?.access_token ||
+        userFromFingerprintResult?.one?.access_token ||
+        access_token;
     }
 
-    const isAlternateAccessToken = verified_user_access_token !== access_token;
-
-    if (!isAlternateAccessToken) {
-      return new Response(
-        "Found the user even though 'userFromAccessToken' was not found. Data might be corrupt",
-        { status: 500 }
-      );
-    }
-
-    // There is an alternate access token found, and the current access_token did not have a user tied to it yet.
-    // We should set `verified_user_access_token` on this user, and add the balance to the alternate user.
-    // The access_token of will be switched to the verified_user_access_token at a later point
-
-    await client.exec(
-      "INSERT INTO users (access_token, verified_user_access_token) VALUES (?, ?)",
-      access_token,
-      verified_user_access_token
-    );
-
-    const verifiedUserClientReferenceId = await getClientReferenceId(
-      verified_user_access_token,
-      env.DB_SECRET
-    );
-    const verifiedUserDOName = getDOName(verifiedUserClientReferenceId);
-
-    const verifiedUserClient = getMultiStub(
+    const payerClient = getMultiStub(
       env.DORM_NAMESPACE,
-      [
-        { name: `${version}-${verifiedUserDOName}` },
-        { name: `${version}-${AGGREGATE_NAME}` },
-      ],
+      [{ name: `${version}-${doName}` }],
       ctx
     );
+    const target = await payerClient.exec(
+      PAYMENT_TARGET,
+      session.id,
+      account
+    );
+    account = target.one.access_token as string;
 
-    // Add the balance to the verified user
-    await verifiedUserClient.exec(
-      "UPDATE users SET balance = balance + ?, email = ?, name = ? WHERE access_token = ?",
+    let accountClient = client;
+    let accountReferenceId = client_reference_id;
+
+    if (account !== access_token) {
+      // There is an alternate access token found. We should set `verified_user_access_token` on this user, and add the balance to the alternate user.
+      // The access_token will be switched to the verified_user_access_token at a later point
+      await client.exec(
+        "INSERT OR IGNORE INTO users (access_token, verified_user_access_token) VALUES (?, ?)",
+        access_token,
+        account
+      );
+
+      accountReferenceId = await getClientReferenceId(account, env.DB_SECRET);
+      accountClient = getMultiStub(
+        env.DORM_NAMESPACE,
+        [
+          { name: `${version}-${getDOName(accountReferenceId)}` },
+          { name: `${version}-${AGGREGATE_NAME}` },
+        ],
+        ctx
+      );
+    }
+
+    const added = await accountClient.exec(
+      ADD_PAYMENT,
+      session.id,
+      account,
+      accountReferenceId,
       amount_total,
       customer_details.email,
       customer_details.name || null,
-      verified_user_access_token
+      verified_email || null,
+      card_fingerprint || null,
+      Date.now()
     );
+    await accountClient.exec(CREDIT_PAYMENTS);
 
-    return new Response("Payment processed successfully", { status: 200 });
+    return new Response(
+      added.array.length
+        ? "Payment processed successfully"
+        : "Payment was already processed",
+      { status: 200 }
+    );
   }
 
   return new Response("Event not handled", { status: 200 });
